@@ -656,6 +656,20 @@ class Optimization:
             cp.Parameter(self.num_timesteps, name=f"cost_per_load_{k}")
             for k in range(num_def_loads)
         ]
+        # PLANWAARDE: value per kWh in a deferrable load, and the upper bound on its energy.
+        self.param_def_value = [
+            cp.Parameter(nonneg=True, name=f"def_value_{k}") for k in range(num_def_loads)
+        ]
+        self.param_def_energy_upper = [
+            cp.Parameter(nonneg=True, name=f"def_energy_upper_{k}") for k in range(num_def_loads)
+        ]
+        # PLANWAARDE: shortfall on the energy requirement (Wh). Upper bound 0 without the new
+        # parameters = upstream behaviour; with them it equals the requirement, so an unreachable
+        # requirement never makes the problem infeasible.
+        self.param_def_shortfall_max = [
+            cp.Parameter(nonneg=True, name=f"def_shortfall_max_{k}") for k in range(num_def_loads)
+        ]
+        self.param_def_shortfall_penalty = cp.Parameter(nonneg=True, name="def_shortfall_penalty")
 
         # Per-battery Scalar Parameters (#610). A list of length self.n_batt,
         # one cp.Parameter per battery, indexed k in range(self.n_batt) - this
@@ -668,6 +682,10 @@ class Optimization:
         ]
         self.param_soc_final = [
             cp.Parameter(nonneg=True, name=f"soc_final_{k}") for k in range(self.n_batt)
+        ]
+        # PLANWAARDE: value of the energy left in the battery at the end of the horizon (EUR/kWh).
+        self.param_terminal_value = [
+            cp.Parameter(nonneg=True, name=f"terminal_value_{k}") for k in range(self.n_batt)
         ]
 
         # Battery power limits — parameterised so SoC-derated values arriving
@@ -3732,6 +3750,11 @@ class Optimization:
             p_def_bin2.append(cp.Variable(n, boolean=True, name=f"p_def_bin2_{k}"))
 
         vars_dict["p_deferrable"] = p_deferrable
+        # PLANWAARDE: shortfall on the energy requirement per load (Wh),
+        # see param_def_shortfall_max.
+        vars_dict["def_shortfall"] = [
+            cp.Variable(nonneg=True, name=f"def_shortfall_{k}") for k in range(num_deferrable_loads)
+        ]
         vars_dict["p_def_bin1"] = p_def_bin1
         vars_dict["p_def_start"] = p_def_start
         vars_dict["p_def_bin2"] = p_def_bin2
@@ -4197,6 +4220,25 @@ class Optimization:
                 -self.param_soc_floor_penalty
                 * sum(cp.sum(s) for s in soc_floor_shortfall if s is not None)
             )
+        # PLANWAARDE: terminal value. + v * E_end, with E_end = E_init - sum(energy_change);
+        # the constant drops out. Same energy_change as the SOC recursion.
+        if self.optim_conf["set_use_battery"]:
+            _bc = self._battery_conf_as_lists()
+            for k in range(len(self.vars["p_sto_pos"])):
+                _flow = self.vars["p_sto_pos"][k] * (1 / _bc["eff_dis"][k]) + self.vars[
+                    "p_sto_neg"
+                ][k] * _bc["eff_chg"][k]
+                objective_terms.append(-scale * self.param_terminal_value[k] * cp.sum(_flow))
+
+        # PLANWAARDE: value per kWh in a deferrable load, on top of what it costs.
+        _p_def = self.vars.get("p_deferrable", None)
+        if _p_def is not None:
+            for k, _v in enumerate(self.param_def_value):
+                if k < len(_p_def):
+                    objective_terms.append(scale * _v * cp.sum(_p_def[k]))
+        # PLANWAARDE: a shortfall on the requirement costs def_shortfall_penalty EUR per kWh.
+        for _t in self.vars.get("def_shortfall", []):
+            objective_terms.append(-0.001 * self.param_def_shortfall_penalty * _t)
 
         # Battery-first priority penalty (issue #834/#1002). battery_first_penalty
         # is the grid import that occurs while the battery is still above its
@@ -8072,6 +8114,14 @@ class Optimization:
                     self.deferrable_with_max_cost[k] = (max_cost[k], load_is_scheduled)
 
                     self.logger.debug(f"Deferrable load {k}: max cost constraint added")
+                    # PLANWAARDE: this branch keeps the requirement as an equality;
+                    # energy_max has no effect here.
+                    _emax_mc = self.optim_conf.get("deferrable_load_energy_max") or []
+                    if k < len(_emax_mc) and (_emax_mc[k] or 0) > 0:
+                        self.logger.warning(
+                            f"Deferrable load {k}: deferrable_load_energy_max is ignored "
+                            "because deferrable_load_max_cost is set"
+                        )
 
                 # Big-M value: maximum possible energy consumption
                 # = max_power * num_timesteps * time_step
@@ -8100,16 +8150,18 @@ class Optimization:
                     )
                 else:
                     # No-max-cost energy constraint
+                    # PLANWAARDE: + shortfall (0 without the new parameters,
+                    # see param_def_shortfall_max).
+                    _shortfall = self.vars["def_shortfall"][k]
+                    constraints.append(_shortfall <= self.param_def_shortfall_max[k])
                     constraints.append(
-                        total_energy_expr
+                        total_energy_expr + _shortfall
                         >= self.param_target_energy[k]
                         - M_energy * (1 - self.param_energy_active[k])
                     )
-                    constraints.append(
-                        total_energy_expr
-                        <= self.param_target_energy[k]
-                        + M_energy * (1 - self.param_energy_active[k])
-                    )
+                    # PLANWAARDE: upper bound as a Parameter. Without energy_max it equals the
+                    # requirement (active) or M_energy (inactive): upstream behaviour.
+                    constraints.append(total_energy_expr <= self.param_def_energy_upper[k])
 
             # Generic Constraints (Window)
 
@@ -8837,6 +8889,16 @@ class Optimization:
             p_def_k = get_val(self.vars["p_deferrable"][k])
             opt_tp[f"P_deferrable{k}"] = p_def_k
             p_def_sum += p_def_k
+            # PLANWAARDE: shortfall on the requirement whenever the load uses the new parameters,
+            # also with no requirement (then 0), so the sensor always exists for such a load.
+            if getattr(self, "_def_uses_new_params", {}).get(k, False):
+                _tk = float(self.vars["def_shortfall"][k].value or 0.0)
+                _tk = 0.0 if _tk < 1.0 else _tk
+                opt_tp[f"deferrable{k}_shortfall_wh"] = _tk
+                if _tk > 0:
+                    self.logger.warning(
+                        f"Deferrable load {k}: requirement not reachable, shortfall {_tk:.0f} Wh"
+                    )
 
         # Tank-to-tank transfers (modulated pump flows): one additive column per
         # flow, in W to match the other power columns - the actionable pump schedule.
@@ -9823,6 +9885,21 @@ class Optimization:
                     1e-3,
                 )
             )
+        # PLANWAARDE: with a terminal value there is no fixed end state.
+        _fv = self.optim_conf.get("battery_terminal_value")
+        for k in range(self.n_batt):
+            if _fv is None:
+                self.param_terminal_value[k].value = 0.0
+            else:
+                _fvk = _fv[k] if isinstance(_fv, list) else _fv
+                self.param_terminal_value[k].value = float(_fvk)
+        if _fv is not None:
+            self.param_soc_final_penalty.value = 0.0
+            self.param_soc_final_reward.value = 0.0
+        # PLANWAARDE: penalty per kWh of shortfall; well above any import price.
+        self.param_def_shortfall_penalty.value = 10.0 * max(
+            float(np.max(np.abs(np.asarray(unit_load_cost, dtype=float)))), 1.0
+        )
         self.param_prod_price.value = unit_prod_price
         if self.n_inv > 1:
             # Spill only competes with a negative price, so in each step the base is the
@@ -10174,6 +10251,32 @@ class Optimization:
             else:
                 self.param_target_energy[k].value = 0.0
                 self.param_energy_active[k].value = 0.0  # Constraint is relaxed (Big-M)
+            # PLANWAARDE: upper bound and value per kWh.
+            if k < len(self.param_def_energy_upper):
+                _emax = (self.optim_conf.get("deferrable_load_energy_max") or [])
+                _emax_k = _emax[k] if k < len(_emax) and _emax[k] is not None else 0
+                _M = nominal_power * n * self.time_step * 2
+                if k in window_empty_loads:
+                    _up = 0.0
+                elif _emax_k > 0:
+                    _up = max(float(_emax_k), self.param_target_energy[k].value)
+                elif self.param_energy_active[k].value:
+                    _up = self.param_target_energy[k].value
+                else:
+                    _up = _M
+                self.param_def_energy_upper[k].value = _up
+                _uses_new_params = _emax_k > 0 or (
+                    k < len(self.optim_conf.get("deferrable_load_value") or [])
+                    and (self.optim_conf["deferrable_load_value"][k] or 0) > 0
+                )
+                self.param_def_shortfall_max[k].value = (
+                    self.param_target_energy[k].value if _uses_new_params else 0.0
+                )
+                if not hasattr(self, "_def_uses_new_params"):
+                    self._def_uses_new_params = {}
+                self._def_uses_new_params[k] = bool(_uses_new_params)
+                _val = (self.optim_conf.get("deferrable_load_value") or [])
+                self.param_def_value[k].value = float(_val[k]) if k < len(_val) and _val[k] else 0.0
 
             # Fractional remainder step (issue #1105): the (remaining) energy target as
             # steps at nominal power is f + r. Whole steps stay strict ON/OFF; the single
@@ -10529,7 +10632,14 @@ class Optimization:
                     f"Deferrable load {k}: deactivated (operating requirement met "
                     "by def_current_operating_timesteps, issue #983)"
                 )
-            elif (has_operating_requirement or is_sequence) and not window_outside_horizon:
+            elif (
+                has_operating_requirement
+                or is_sequence
+                or (  # PLANWAARDE: only an energy_max, no requirement
+                    k < len(self.optim_conf.get("deferrable_load_energy_max") or [])
+                    and (self.optim_conf["deferrable_load_energy_max"][k] or 0) > 0
+                )
+            ) and not window_outside_horizon:
                 self.param_load_active[k].value = 1.0
             else:
                 self.param_load_active[k].value = 0.0

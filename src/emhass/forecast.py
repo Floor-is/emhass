@@ -3511,8 +3511,14 @@ class Forecast:
             self.var_load_new = self.var_load + "_positive"
         else:
             days_list = get_days_list(days_min_load_forecast)
+            # planwaarde: minimal history for the load forecast. Without it a busy load
+            # sensor pushed dayahead-optim past the caller's HTTP timeout (upstream now
+            # always sends no_attributes; minimal_response is the fork's addition).
             if not await rh.get_data(
-                days_list, var_list, hold_unchanged_tail=(method == "mlforecaster")
+                days_list,
+                var_list,
+                minimal_response=True,
+                hold_unchanged_tail=(method == "mlforecaster"),
             ):
                 return False
         # Interpolation below fills unavailable intervals; remember them so the ML path

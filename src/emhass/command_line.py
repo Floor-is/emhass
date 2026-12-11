@@ -442,6 +442,10 @@ class OptimizationCache:
             "def_current_operating_timesteps",
             "minimum_power_of_deferrable_loads",
             "cost_forecast_per_deferrable_load",
+            # PLANWAARDE: via cp.Parameter, no rebuild on a cache hit.
+            "battery_terminal_value",
+            "deferrable_load_value",
+            "deferrable_load_energy_max",
             # shared_thermal_tanks has its own structural hash field above
             "shared_thermal_tanks",
             # deferrable_load_groups has its own explicit field below, which keys a
@@ -4601,6 +4605,23 @@ async def _publish_deferrable_loads(ctx: PublishContext, opt_res_latest: pd.Data
             **ctx.common_kwargs,
         )
         cols.append(col_name)
+        # PLANWAARDE: shortfall on the requirement as its own sensor. The column only
+        # exists when the load uses the new parameters, so upstream behaviour is unchanged.
+        col_sf = f"deferrable{k}_shortfall_wh"
+        if col_sf in opt_res_latest.columns:
+            ids_sf = ctx.params["passed_data"].get("custom_deferrable_shortfall_id") or []
+            ent = ids_sf[k] if k < len(ids_sf) else {}
+            await ctx.rh.post_data(
+                opt_res_latest[col_sf],
+                ctx.idx,
+                ent.get("entity_id", f"sensor.p_deferrable{k}_shortfall"),
+                "energy",
+                ent.get("unit_of_measurement", "Wh"),
+                ent.get("friendly_name", f"Deferrable Load {k} shortfall"),
+                type_var="shortfall",
+                **ctx.common_kwargs,
+            )
+            cols.append(col_sf)
     return cols
 
 
